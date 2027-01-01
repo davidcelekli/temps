@@ -1,0 +1,29 @@
+name: t
+on: {push: {branches: ['tmp/**']}}
+permissions: {contents: read}
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: {part: [tests, clippy, f0, f1]}
+    env: {TEMPS_TEST_DATABASE_URL: "postgresql://test_user:test_password@localhost:5432/test_db", CARGO_TERM_COLOR: never}
+    steps:
+      - run: >-
+          docker run -d --name timescaledb -e POSTGRES_DB=test_db -e POSTGRES_USER=test_user -e POSTGRES_PASSWORD=test_password -e POSTGRES_HOST_AUTH_METHOD=trust -p 5432:5432 timescale/timescaledb-ha:pg18 postgres -c timescaledb.max_background_workers=0 -c max_connections=400
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: {toolchain: 1.99.1, components: "clippy, rustfmt"}
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - if: matrix.part == 'clippy'
+        run: cargo clippy -p temps-revenue --all-targets --all-features -- -D warnings && cargo fmt -p temps-revenue -- --check && python3 scripts/rule_drift.py
+      - if: matrix.part == 'tests'
+        run: cargo test -p temps-revenue 2>&1 | grep -v Compiling | tee o.txt; echo "SKIPPED $(grep -c "skipping revenue" o.txt)"; ! grep -q "FAILED\|^error" o.txt
+      - if: matrix.part == 'f1'
+        run: python3 .t/mut.py 0
+      - if: matrix.part == 'f0'
+        run: |
+          git fetch -q --depth 1 https://github.com/gotempsh/temps.git main
+          git show FETCH_HEAD:crates/temps-revenue/src/service/import.rs > crates/temps-revenue/src/service/import.rs
+          cargo test -p temps-revenue --test end_to_end 2>&1 | grep "FAILED\|left:\|right:\|test result" | sed 's/^/OLD /'
