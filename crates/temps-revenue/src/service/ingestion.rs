@@ -273,7 +273,7 @@ async fn upsert_customer(
 }
 
 /// Set or clear the customer's `churned_at` after a subscription lifecycle
-/// event.
+/// event or a CSV import.
 ///
 /// A customer whose subscriptions have all ended churned at their latest
 /// cancellation. One with an open subscription is not churned, so a customer
@@ -282,7 +282,7 @@ async fn upsert_customer(
 ///
 /// This reads the projected rows only, never the event at hand, so the order
 /// in which the webhooks of several subscriptions arrive does not matter.
-async fn project_customer_churn(
+pub(super) async fn project_customer_churn(
     txn: &DatabaseTransaction,
     integration: &IntegrationModel,
     customer_ref: &str,

@@ -17,20 +17,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use http::HeaderMap;
 use sea_orm::{
-    ConnectionTrait, Database, DatabaseBackend, EntityTrait, Statement, TransactionTrait,
+    sea_query::Expr, ConnectionTrait, Database, DatabaseBackend, EntityTrait, Statement,
+    TransactionTrait,
 };
 use sha2::Sha256;
 
 use temps_core::EncryptionService;
 use temps_entities::revenue_customers_state;
 use temps_revenue::{
-    CreateIntegrationInput, CreateIntegrationOutcome, IngestOutcome, IntegrationView,
-    ProviderRegistry, RevenueAnalyticsService, RevenueError, RevenueImportService,
-    RevenueIngestionService, RevenueIntegrationService, STATUS_AWAITING_SECRET,
+    CreateIntegrationInput, CreateIntegrationOutcome, ImportOutcome, IngestOutcome,
+    IntegrationView, MetricsSummary, ProviderRegistry, RevenueAnalyticsService, RevenueError,
+    RevenueImportService, RevenueIngestionService, RevenueIntegrationService,
+    STATUS_AWAITING_SECRET,
 };
 use temps_test_utils::TestDatabase;
 use tokio::task::JoinHandle;
@@ -240,6 +242,8 @@ type SubscriptionWebhook = (&'static str, &'static str, &'static str, i64);
 struct ChurnFixture {
     db: TestDatabase,
     ingestion: Arc<RevenueIngestionService>,
+    import: RevenueImportService,
+    integration_id: i32,
     path_token: String,
 }
 
@@ -258,10 +262,11 @@ impl ChurnFixture {
             ProviderRegistry::default_registry(),
         ));
         let ingestion = Arc::new(RevenueIngestionService::new(
-            conn,
+            conn.clone(),
             integrations.clone(),
             ProviderRegistry::default_registry(),
         ));
+        let import = RevenueImportService::new(conn, integrations.clone());
         let integration = integrations
             .create(CreateIntegrationInput {
                 project_id: 1006,
@@ -274,8 +279,35 @@ impl ChurnFixture {
         Some(Self {
             db,
             ingestion,
+            import,
+            integration_id: integration.id,
             path_token: integration.webhook_path_token,
         })
+    }
+
+    /// Import a subscriptions CSV with these rows:
+    /// `id,customer,status,created,canceled_at`, each $20 a month.
+    async fn import(&self, rows: &[String]) -> ImportOutcome {
+        let mut csv =
+            "currency,plan.amount,plan.interval,id,customer,status,created,canceled_at\n"
+                .to_string();
+        for row in rows {
+            csv.push_str(&format!("usd,2000,month,{row}\n"));
+        }
+        let outcome = self
+            .import
+            .import_subscriptions_csv(1006, self.integration_id, csv.as_bytes())
+            .await
+            .expect("import");
+        assert_eq!(outcome.skipped_invalid, 0, "{:?}", outcome.errors);
+        outcome
+    }
+
+    async fn summary(&self) -> MetricsSummary {
+        RevenueAnalyticsService::new(self.db.connection_arc())
+            .summary(1006, "usd")
+            .await
+            .expect("summary")
     }
 
     /// Start ingesting `webhook`.
@@ -298,13 +330,9 @@ impl ChurnFixture {
     /// The customer's active and churned counts, and the stored churn time
     /// (unix seconds).
     async fn churn(&self) -> (i64, i64, Option<i64>) {
-        let conn = self.db.connection_arc();
-        let summary = RevenueAnalyticsService::new(conn.clone())
-            .summary(1006, "usd")
-            .await
-            .expect("summary");
+        let summary = self.summary().await;
         let customers = revenue_customers_state::Entity::find()
-            .all(conn.as_ref())
+            .all(self.db.connection_arc().as_ref())
             .await
             .expect("customers");
         assert_eq!(customers.len(), 1);
@@ -467,6 +495,111 @@ async fn an_update_after_the_cancellation_does_not_hide_the_churn() {
             return;
         };
         assert_eq!(result, (0, 1, Some(churned_at)), "{webhooks:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_import_sets_the_churn_of_its_customers() {
+    let now = Utc::now().timestamp();
+    let old = now - 90 * 86_400;
+    let row = |sub: &str, status: &str, canceled_at: Option<i64>| {
+        let canceled_at = canceled_at.map(|at| at.to_string()).unwrap_or_default();
+        format!("{sub},cus_order,{status},{old},{canceled_at}")
+    };
+    let a = row("sub_a", "canceled", Some(now - 60));
+    let b = row("sub_b", "canceled", Some(now - 30));
+    let live = row("sub_c", "active", None);
+    let cases = [
+        (vec![a.clone()], (0, 1, Some(now - 60))),
+        // The latest cancellation counts, wherever it is in the file.
+        (vec![a.clone(), b.clone()], (0, 1, Some(now - 30))),
+        (vec![b, a.clone()], (0, 1, Some(now - 30))),
+        (vec![a.clone(), live.clone()], (1, 0, None)),
+        (vec![live, a], (1, 0, None)),
+        // Churned, but not in the last 30 days.
+        (
+            vec![row("sub_a", "canceled", Some(old + 60))],
+            (0, 0, Some(old + 60)),
+        ),
+        // Without a cancellation time, the row's newest time stands in.
+        (vec![row("sub_a", "canceled", None)], (0, 0, Some(old))),
+        (vec![row("sub_a", "incomplete", None)], (1, 0, None)),
+    ];
+    for (rows, expected) in cases {
+        let Some(fixture) = ChurnFixture::new().await else {
+            return;
+        };
+        fixture.import(&rows).await;
+        assert_eq!(fixture.churn().await, expected, "{rows:?}");
+    }
+}
+
+/// Ten customers moved from Stripe, three of whom had left.
+#[tokio::test]
+async fn an_import_leaves_churned_customers_out_of_the_averages() {
+    let Some(fixture) = ChurnFixture::new().await else {
+        return;
+    };
+    let now = Utc::now().timestamp();
+    let rows: Vec<String> = (0..10)
+        .map(|i| match i {
+            0..3 => format!("sub_{i},cus_{i},canceled,{},{}", now - 900, now - 60),
+            _ => format!("sub_{i},cus_{i},active,{},", now - 900),
+        })
+        .collect();
+    let figures = |s: MetricsSummary| (s.active_customers, s.churned_last_30d, s.arpu_minor);
+    assert_eq!(fixture.import(&rows).await.inserted, 10);
+    assert_eq!(figures(fixture.summary().await), (7, 3, 2000));
+
+    // As left behind by an import that did not set the churn. Uploading the
+    // file again corrects it, although no subscription changes.
+    let conn = fixture.db.connection_arc();
+    revenue_customers_state::Entity::update_many()
+        .col_expr(
+            revenue_customers_state::Column::ChurnedAt,
+            Expr::value(Option::<DateTime<Utc>>::None),
+        )
+        .exec(conn.as_ref())
+        .await
+        .expect("forget the churn");
+    assert_eq!(figures(fixture.summary().await), (10, 0, 1400));
+    assert_eq!(fixture.import(&rows).await.skipped_stale, 10);
+    assert_eq!(figures(fixture.summary().await), (7, 3, 2000));
+}
+
+#[tokio::test]
+async fn an_import_and_webhooks_agree_on_the_churn() {
+    let now = Utc::now().timestamp();
+    let webhooks = [
+        ("created", "sub_a", "active", now - 100),
+        ("deleted", "sub_a", "canceled", now - 60),
+    ];
+    let cases = [
+        // A subscription that only the file knows is live.
+        (
+            format!("sub_b,cus_order,active,{},", now - 100),
+            (1, 0, None),
+        ),
+        // The file was exported before the cancellation.
+        (
+            format!("sub_a,cus_order,active,{},", now - 100),
+            (0, 1, Some(now - 60)),
+        ),
+        // A later cancellation that no webhook reported.
+        (
+            format!("sub_b,cus_order,canceled,{},{}", now - 100, now - 30),
+            (0, 1, Some(now - 30)),
+        ),
+    ];
+    for (row, expected) in cases {
+        let Some(fixture) = ChurnFixture::new().await else {
+            return;
+        };
+        for webhook in webhooks {
+            fixture.deliver(webhook).await.expect("ingest");
+        }
+        fixture.import(std::slice::from_ref(&row)).await;
+        assert_eq!(fixture.churn().await, expected, "{row}");
     }
 }
 

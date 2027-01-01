@@ -20,6 +20,7 @@
 //!
 //! See the handler module for the HTTP surface and expected columns.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -37,6 +38,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::RevenueError;
 use crate::providers::{minor_units_from_f64, MAX_MINOR_AMOUNT};
+use crate::service::ingestion::project_customer_churn;
 use crate::service::integration::RevenueIntegrationService;
 
 /// Outcome of a single CSV import run, returned to the user so they can
@@ -119,6 +121,8 @@ impl RevenueImportService {
             .from_reader(csv_bytes);
 
         let txn = self.db.begin().await?;
+        // Sorted, so that two imports lock the customers in the same order.
+        let mut customers = BTreeSet::new();
 
         // Row enumeration starts at 2 (line 1 is the header).
         for (idx, record) in reader.deserialize::<SubscriptionRow>().enumerate() {
@@ -150,6 +154,14 @@ impl RevenueImportService {
                     return Err(e);
                 }
             }
+            // Also for a stale row: a second upload of the same file corrects
+            // customers from an import that did not set their churn.
+            customers.extend(row.customer);
+        }
+
+        // After all rows: a customer's subscriptions can be anywhere in the file.
+        for customer_ref in &customers {
+            project_customer_churn(&txn, &integration, customer_ref).await?;
         }
 
         txn.commit().await?;
